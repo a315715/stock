@@ -497,7 +497,8 @@ function setSortBy(key){
 }
 
 function renderOverview(){
-  const stocks=Object.values(DB.stocks);
+  const allStocks=Object.values(DB.stocks);
+  const stocks=allStocks.filter(s=>(s.shares||0)>0);
   document.getElementById('stockCount').textContent=stocks.length;
   let totalMV=0,totalCost=0,totalDiv=0;
 
@@ -1068,7 +1069,8 @@ function renderRecentTx(){
 
 // ══ STATS PAGE ════════════════════════════════════════
 function renderStats(){
-  const stocks=Object.values(DB.stocks);
+  const allStocks=Object.values(DB.stocks);
+  const stocks=allStocks.filter(s=>(s.shares||0)>0);
   let totalDiv=0,totalMV=0,totalCost=0;
   stocks.forEach(s=>{
     totalDiv+=calcTotalDiv(s);
