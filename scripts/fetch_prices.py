@@ -10,6 +10,14 @@
 也產生新的 Git Commit（例如假日、收盤後重複執行、Yahoo 回傳同一組昨收資料
 的情況）。比較時刻意排除 updated/_updated/_ok/_fail 這些每次執行必然不同的
 欄位，JSON 結構、既有欄位名稱完全不變。
+
+2026/12/22 修改：
+1. 股票清單改由 data/tickers.json 動態讀取，取代原本寫死在程式碼內的
+   TICKERS 與 BOND_ETF_TICKERS，日後新增或出清標的（如新增 00927、移除已
+   出清之 00937B 與 5880）只需編輯 tickers.json，免修改腳本程式碼。
+2. fetch_price() 新增 .TW / .TWO 自動 fallback 機制：先依 tickers.json
+   設定的市場別查詢，若失敗則自動改試另一後綴，避免手動分類遺漏導致抓不到價。
+3. 完整保留既有 JSON 結構（含 _liveCount/_fallbackCount 診斷欄位）與 log 格式。
 """
 import json
 import os
@@ -17,33 +25,60 @@ import urllib.request
 import urllib.error
 from datetime import datetime, timezone, timedelta
 
-# 持股清單（只需要現有庫存股的代號）
-# 2026/07/13 修正：00724B 是舊代碼，群益ESG投等債20+ 正確代碼是 00937B（已跟 Alvin
-# 確認）；00881（國泰台灣5G+）、2882（國泰金）已出清，從追蹤清單移除，避免抓不必要
-# 的資料，也避免佔用 00937B 原本被漏掉的名額。
-TICKERS = [
-    '2317',   # 鴻海
-    '2535',   # 達欣工
-    '2890',   # 永豐金
-    '2881',   # 富邦金
-    '6239',   # 力成
-    '00878',  # 國泰永續高股息
-    '00937B', # 群益ESG投等債20+（修正：原本誤植為 00724B）
-    '5880',   # 合庫金
-    '2303',   # 聯電
-    '0056',   # 元大高股息
-]
-
-# 債券 ETF 在 TPEx（櫃買）掛牌，symbol 要用 .TWO 而不是 .TW
-BOND_ETF_TICKERS = ('00937B',)
-
 # 寫入 data/prices.json 時，比較新舊資料是否有變化，只看這幾個欄位
 COMPARE_FIELDS = ('price', 'prevClose', 'change', 'changePct')
 
+TICKERS_PATH = 'data/tickers.json'
 PRICES_PATH = 'data/prices.json'
 
 
-def fetch_price(ticker):
+def load_tickers():
+    """從 data/tickers.json 讀取股票清單，回傳 (tickers_list, two_set)。
+
+    2026/12/22 新增：取代原本寫死的清單（2026/07/13 曾修正 00724B->00937B
+    並移除 00881、2882）。改讀外部 JSON 後，只需維護 data/tickers.json。
+    """
+    if not os.path.exists(TICKERS_PATH):
+        raise FileNotFoundError(f'找不到 {TICKERS_PATH}，請先建立股票清單檔案。')
+
+    with open(TICKERS_PATH, 'r', encoding='utf-8') as f:
+        cfg = json.load(f)
+
+    tw_list = [str(t).strip() for t in cfg.get('TW', []) if str(t).strip()]
+    two_list = [str(t).strip() for t in cfg.get('TWO', []) if str(t).strip()]
+
+    # 保持順序且去除重複
+    all_tickers = list(dict.fromkeys(tw_list + two_list))
+    return all_tickers, set(two_list)
+
+
+def _request_yahoo(symbol):
+    """對單一 Yahoo symbol 發送請求，支援 query1 / query2 fallback。"""
+    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=1d'
+    headers = {
+        'User-Agent': 'Mozilla/5.0',
+        'Accept': 'application/json',
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+            return data['chart']['result'][0]['meta']
+    except Exception as e:
+        print(f' {symbol} 失敗: {e}')
+        # fallback: query2
+        try:
+            url2 = url.replace('query1', 'query2')
+            req2 = urllib.request.Request(url2, headers=headers)
+            with urllib.request.urlopen(req2, timeout=10) as resp2:
+                data2 = json.loads(resp2.read().decode())
+                return data2['chart']['result'][0]['meta']
+        except Exception as e2:
+            print(f' {symbol} fallback 也失敗: {e2}')
+            return None
+
+
+def fetch_price(ticker, two_set):
     """抓取單一股票現價，回傳 (price, prev_close, source, prev_source) 或 (None, None, None, None)。
 
     source 是診斷用欄位：'live'＝Yahoo 有回傳 regularMarketPrice（真的即時價）、
@@ -54,32 +89,26 @@ def fetch_price(ticker):
     情況一直發生、但沒有任何紀錄可以確認，這次先加診斷欄位，下次排程跑完看
     log／prices.json 裡的 source 欄位，才能確認是 Yahoo 真的沒有即時資料
     （例如非交易時段），還是查詢方式本身有問題。
+
+    2026/12/22 修改：優先使用 tickers.json 指定的 .TW / .TWO，若失敗則自動改試
+    另一後綴，降低人工維護分類錯誤的風險。
     """
-    symbol = ticker + ('.TWO' if ticker in BOND_ETF_TICKERS else '.TW')
-    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range=1d'
-    headers = {
-        'User-Agent': 'Mozilla/5.0',
-        'Accept': 'application/json',
-    }
-    try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-        meta = data['chart']['result'][0]['meta']
-        return _extract_price(meta)
-    except Exception as e:
-        print(f'  {ticker} 失敗: {e}')
-        # fallback: query2
-        try:
-            url2 = url.replace('query1', 'query2')
-            req2 = urllib.request.Request(url2, headers=headers)
-            with urllib.request.urlopen(req2, timeout=10) as resp2:
-                data2 = json.loads(resp2.read().decode())
-            meta2 = data2['chart']['result'][0]['meta']
-            return _extract_price(meta2)
-        except Exception as e2:
-            print(f'  {ticker} fallback 也失敗: {e2}')
-            return None, None, None, None
+    primary_suffix = '.TWO' if ticker in two_set else '.TW'
+    fallback_suffix = '.TW' if primary_suffix == '.TWO' else '.TWO'
+
+    for suffix in (primary_suffix, fallback_suffix):
+        symbol = ticker + suffix
+        meta = _request_yahoo(symbol)
+        if meta is not None:
+            try:
+                price, prev_close, source, prev_source = _extract_price(meta)
+                if suffix != primary_suffix:
+                    print(f' ({ticker} 使用 fallback 後綴 {suffix} 成功)', end=' ')
+                return price, prev_close, source, prev_source
+            except Exception as e:
+                print(f' {symbol} 解析失敗: {e}')
+
+    return None, None, None, None
 
 
 def _extract_price(meta):
@@ -161,15 +190,16 @@ def main():
     now_tw = datetime.now(tz_tw)
     updated = now_tw.strftime('%Y-%m-%dT%H:%M:%S+08:00')
 
-    print(f'開始抓取股價，時間：{updated}')
+    tickers, two_set = load_tickers()
+    print(f'開始抓取股價，時間：{updated}（共 {len(tickers)} 檔）')
 
     results = {}
     ok, fail = 0, 0
     live_count, fallback_count = 0, 0
 
-    for ticker in TICKERS:
-        print(f'  抓取 {ticker}...', end=' ')
-        price, prev, source, prev_source = fetch_price(ticker)
+    for ticker in tickers:
+        print(f' 抓取 {ticker}...', end=' ')
+        price, prev, source, prev_source = fetch_price(ticker, two_set)
 
         if price is not None:
             change = round(price - prev, 2) if prev else 0
@@ -180,7 +210,7 @@ def main():
                 'change': change,
                 'changePct': change_pct,
                 'updated': updated,
-                'source': source,        # 診斷欄位：'live' 或 'prevClose_fallback'，見 fetch_price() 說明
+                'source': source,  # 診斷欄位：'live' 或 'prevClose_fallback'，見 fetch_price() 說明
                 'prevSource': prev_source,  # 診斷欄位：昨收價是從 'previousClose' 還是 'chartPreviousClose' 拿到的
             }
             if source == 'live':
@@ -202,7 +232,7 @@ def main():
         print('Skip updating prices.json.')
         return
 
-    # 加上整體更新時間；_liveCount/_fallbackCount 是這次新增的診斷統計，
+    # 加上整體更新時間；_liveCount/_fallbackCount 是診斷統計，
     # 用來確認「regularMarketPrice 缺失」是不是每次都發生
     output = {
         '_updated': updated,
@@ -213,6 +243,7 @@ def main():
         'prices': results,
     }
 
+    os.makedirs(os.path.dirname(PRICES_PATH), exist_ok=True)
     with open(PRICES_PATH, 'w', encoding='utf-8') as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
 
